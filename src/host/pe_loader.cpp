@@ -26,15 +26,18 @@ __attribute__((weak)) void host_gpu_queue_unlock() {}
 #include <locale.h>
 #include <malloc.h>
 #include <mutex>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <string>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 #include <vector>
@@ -1313,11 +1316,49 @@ static uint32_t BBHOST_MS_ABI pe_SetEnvironmentVariableW(const win_wchar* lpName
 }
 
 // Files & Paths
+static int open_unix_pipe(const std::string& pipe_name) {
+    std::vector<std::string> candidates;
+    std::string run_dir;
+    if (const char* xdg = getenv("XDG_RUNTIME_DIR"); xdg && *xdg) {
+        run_dir = xdg;
+    } else {
+        run_dir = "/run/user/" + std::to_string(getuid());
+    }
+    candidates.push_back(run_dir + "/" + pipe_name);
+    candidates.push_back(run_dir + "/app/com.discordapp.Discord/" + pipe_name);
+    candidates.push_back(run_dir + "/app/com.discordapp.DiscordCanary/" + pipe_name);
+    candidates.push_back(run_dir + "/snap.discord/" + pipe_name);
+    candidates.push_back("/tmp/" + pipe_name);
+    for (const auto& sock_path : candidates) {
+        if (sock_path.size() >= sizeof(sockaddr_un::sun_path)) continue;
+        int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd < 0) continue;
+        struct sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        memcpy(addr.sun_path, sock_path.c_str(), sock_path.size() + 1);
+        if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0) {
+            return fd;
+        }
+        close(fd);
+    }
+    return -1;
+}
+
 static void* BBHOST_MS_ABI pe_CreateFileW(const win_wchar* lpFileName, uint32_t dwDesiredAccess,
                                           uint32_t, void*, uint32_t dwCreationDisposition,
                                           uint32_t, void*) {
     if (!lpFileName) return (void*)-1;
     std::string path = win_utf16_to_utf8(lpFileName);
+    if (path.rfind("//./pipe/", 0) == 0 || path.rfind("//?/pipe/", 0) == 0) {
+        int fd = open_unix_pipe(path.substr(9));
+        if (fd < 0) {
+            t_last_error = 2; // ERROR_FILE_NOT_FOUND
+            return (void*)-1;
+        }
+        WinHandleObj* h = alloc_win_handle(WIN_HANDLE_FILE);
+        h->fd = fd;
+        return h;
+    }
     int flags = 0;
     if ((dwDesiredAccess & 0xC0000000) == 0xC0000000) flags = O_RDWR;
     else if (dwDesiredAccess & 0x40000000) flags = O_WRONLY;
@@ -1355,10 +1396,44 @@ static uint32_t BBHOST_MS_ABI pe_ReadFile(void* hFile, void* lpBuffer, uint32_t 
 static uint32_t BBHOST_MS_ABI pe_WriteFile(void* hFile, const void* lpBuffer, uint32_t nNumberOfBytesToWrite,
                                            uint32_t* lpNumberOfBytesWritten, void*) {
     auto* h = (WinHandleObj*)hFile;
-    int fd = (h && h->type == WIN_HANDLE_FILE) ? h->fd : (hFile == (void*)1 ? 1 : 2);
-    ssize_t n = write(fd, lpBuffer, nNumberOfBytesToWrite);
-    if (n < 0) return 0;
+    int fd = (h && h->magic == 0x57484E44 && h->type == WIN_HANDLE_FILE) ? h->fd : (hFile == (void*)1 ? 1 : 2);
+    ssize_t n = send(fd, lpBuffer, nNumberOfBytesToWrite, MSG_NOSIGNAL);
+    if (n < 0 && errno == ENOTSOCK) {
+        n = write(fd, lpBuffer, nNumberOfBytesToWrite);
+    }
+    if (n < 0) {
+        t_last_error = (errno == EPIPE || errno == ECONNRESET) ? 109 : 5;
+        return 0;
+    }
     if (lpNumberOfBytesWritten) *lpNumberOfBytesWritten = (uint32_t)n;
+    return 1;
+}
+
+static uint32_t BBHOST_MS_ABI pe_PeekNamedPipe(void* hNamedPipe, void* lpBuffer, uint32_t nBufferSize,
+                                               uint32_t* lpBytesRead, uint32_t* lpTotalBytesAvail,
+                                               uint32_t* lpBytesLeftThisMessage) {
+    auto* h = (WinHandleObj*)hNamedPipe;
+    if (!h || h->magic != 0x57484E44 || h->type != WIN_HANDLE_FILE || h->fd < 0) {
+        t_last_error = 6; // ERROR_INVALID_HANDLE
+        return 0;
+    }
+    struct pollfd pfd{};
+    pfd.fd = h->fd;
+    pfd.events = POLLIN;
+    int pr = poll(&pfd, 1, 0);
+    if (pr < 0 || ((pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) && !(pfd.revents & POLLIN))) {
+        t_last_error = 109; // ERROR_BROKEN_PIPE
+        return 0;
+    }
+    int avail = 0;
+    if (ioctl(h->fd, FIONREAD, &avail) != 0 || avail < 0) avail = 0;
+    if (lpTotalBytesAvail) *lpTotalBytesAvail = (uint32_t)avail;
+    if (lpBytesLeftThisMessage) *lpBytesLeftThisMessage = (uint32_t)avail;
+    if (lpBytesRead) *lpBytesRead = 0;
+    if (lpBuffer && nBufferSize > 0 && avail > 0) {
+        ssize_t r = recv(h->fd, lpBuffer, std::min<uint32_t>(nBufferSize, (uint32_t)avail), MSG_PEEK);
+        if (r > 0 && lpBytesRead) *lpBytesRead = (uint32_t)r;
+    }
     return 1;
 }
 
@@ -1769,14 +1844,36 @@ static uint32_t BBHOST_MS_ABI pe_IsProcessorFeaturePresent(uint32_t feature) {
 }
 static void* BBHOST_MS_ABI pe_EncodePointer(void* ptr) { return ptr; }
 static void* BBHOST_MS_ABI pe_DecodePointer(void* ptr) { return ptr; }
-static uint32_t BBHOST_MS_ABI pe_TlsAlloc() { return 0; }
-static uint32_t BBHOST_MS_ABI pe_TlsFree(uint32_t) { return 1; }
-static void* BBHOST_MS_ABI pe_TlsGetValue(uint32_t) { return nullptr; }
-static uint32_t BBHOST_MS_ABI pe_TlsSetValue(uint32_t, void*) { return 1; }
-static uint32_t BBHOST_MS_ABI pe_FlsAlloc(void*) { return 0; }
-static uint32_t BBHOST_MS_ABI pe_FlsFree(uint32_t) { return 1; }
-static void* BBHOST_MS_ABI pe_FlsGetValue(uint32_t) { return nullptr; }
-static uint32_t BBHOST_MS_ABI pe_FlsSetValue(uint32_t, void*) { return 1; }
+static uint32_t BBHOST_MS_ABI pe_return_0() { return 0; }
+static uint32_t BBHOST_MS_ABI pe_return_1() { return 1; }
+
+static constexpr uint32_t MAX_WIN_TLS_SLOTS = 256;
+static std::atomic<uint32_t> g_win_tls_next{1};
+static thread_local void* t_win_tls_values[MAX_WIN_TLS_SLOTS] = {nullptr};
+
+static uint32_t BBHOST_MS_ABI pe_TlsAlloc() {
+    uint32_t idx = g_win_tls_next.fetch_add(1);
+    if (idx >= MAX_WIN_TLS_SLOTS) return 0xFFFFFFFFu; // TLS_OUT_OF_INDEXES
+    t_win_tls_values[idx] = nullptr;
+    return idx;
+}
+static uint32_t BBHOST_MS_ABI pe_TlsFree(uint32_t idx) {
+    if (idx < MAX_WIN_TLS_SLOTS) t_win_tls_values[idx] = nullptr;
+    return 1;
+}
+static void* BBHOST_MS_ABI pe_TlsGetValue(uint32_t idx) {
+    t_last_error = 0;
+    return (idx < MAX_WIN_TLS_SLOTS) ? t_win_tls_values[idx] : nullptr;
+}
+static uint32_t BBHOST_MS_ABI pe_TlsSetValue(uint32_t idx, void* val) {
+    if (idx >= MAX_WIN_TLS_SLOTS) return 0;
+    t_win_tls_values[idx] = val;
+    return 1;
+}
+static uint32_t BBHOST_MS_ABI pe_FlsAlloc(void*) { return pe_TlsAlloc(); }
+static uint32_t BBHOST_MS_ABI pe_FlsFree(uint32_t idx) { return pe_TlsFree(idx); }
+static void* BBHOST_MS_ABI pe_FlsGetValue(uint32_t idx) { return pe_TlsGetValue(idx); }
+static uint32_t BBHOST_MS_ABI pe_FlsSetValue(uint32_t idx, void* val) { return pe_TlsSetValue(idx, val); }
 static void BBHOST_MS_ABI pe_InitializeSListHead(void* head) { if (head) memset(head, 0, 16); }
 static void* BBHOST_MS_ABI pe_InterlockedFlushSList(void* head) { if (head) memset(head, 0, 16); return nullptr; }
 static void BBHOST_MS_ABI pe_TerminateProcess(void*, uint32_t) { abort(); }
@@ -1789,7 +1886,7 @@ static void* BBHOST_MS_ABI pe_RtlLookupFunctionEntry(uint64_t, uint64_t*, void*)
 static void* BBHOST_MS_ABI pe_RtlVirtualUnwind(uint32_t, uint64_t, uint64_t, void*, void*, void**, uint64_t*, void*) { return nullptr; }
 static void* BBHOST_MS_ABI pe_RtlPcToFileHeader(void*, void**) { return nullptr; }
 
-static uint32_t BBHOST_MS_ABI pe_initterm(void (**start)(), void (**end)()) {
+static uint32_t BBHOST_MS_ABI pe_initterm(void (BBHOST_MS_ABI **start)(), void (BBHOST_MS_ABI **end)()) {
     while (start < end) {
         if (*start) (*start)();
         ++start;
@@ -1964,6 +2061,461 @@ static uint64_t BBHOST_MS_ABI pe_VerSetConditionMask(uint64_t condMask, uint32_t
 static uint32_t BBHOST_MS_ABI pe_VerifyVersionInfoW(void*, uint32_t, uint64_t) { return 1; }
 static uint64_t BBHOST_MS_ABI pe_dummy_stub() { return 0; }
 
+// Extended CRT shims for Windows plugin DLLs (msvcrt / ucrtbase / api-ms-win-crt)
+static void* BBHOST_MS_ABI pe_aligned_malloc(size_t size, size_t alignment) {
+    if (alignment < sizeof(void*)) alignment = sizeof(void*);
+    void* p = nullptr;
+    return posix_memalign(&p, alignment, size) == 0 ? p : nullptr;
+}
+static void BBHOST_MS_ABI pe_aligned_free(void* p) { free(p); }
+static size_t BBHOST_MS_ABI pe_msize(void* p) { return p ? malloc_usable_size(p) : 0; }
+static const void* BBHOST_MS_ABI pe_memchr(const void* s, int c, size_t n) { return memchr(s, c, n); }
+static size_t BBHOST_MS_ABI pe_strnlen(const char* s, size_t maxlen) { return s ? strnlen(s, maxlen) : 0; }
+static int BBHOST_MS_ABI pe_strncmp(const char* a, const char* b, size_t n) { return strncmp(a, b, n); }
+static int BBHOST_MS_ABI pe_stricmp(const char* a, const char* b) { return strcasecmp(a, b); }
+static int BBHOST_MS_ABI pe_strnicmp(const char* a, const char* b, size_t n) { return strncasecmp(a, b, n); }
+static char* BBHOST_MS_ABI pe_strcpy(char* d, const char* s) { return strcpy(d, s); }
+static char* BBHOST_MS_ABI pe_strncpy(char* d, const char* s, size_t n) { return strncpy(d, s, n); }
+static char* BBHOST_MS_ABI pe_strcat(char* d, const char* s) { return strcat(d, s); }
+static char* BBHOST_MS_ABI pe_strncat(char* d, const char* s, size_t n) { return strncat(d, s, n); }
+static const char* BBHOST_MS_ABI pe_strchr(const char* s, int c) { return strchr(s, c); }
+static const char* BBHOST_MS_ABI pe_strrchr(const char* s, int c) { return strrchr(s, c); }
+static const char* BBHOST_MS_ABI pe_strstr(const char* h, const char* n) { return strstr(h, n); }
+static const char* BBHOST_MS_ABI pe_strpbrk(const char* s, const char* a) { return strpbrk(s, a); }
+static size_t BBHOST_MS_ABI pe_strspn(const char* s, const char* a) { return strspn(s, a); }
+static size_t BBHOST_MS_ABI pe_strcspn(const char* s, const char* r) { return strcspn(s, r); }
+static char* BBHOST_MS_ABI pe_strdup(const char* s) { return s ? strdup(s) : nullptr; }
+static char* BBHOST_MS_ABI pe_strerror(int errnum) { return strerror(errnum); }
+
+static int BBHOST_MS_ABI pe_atoi(const char* s) { return s ? atoi(s) : 0; }
+static int32_t BBHOST_MS_ABI pe_atol(const char* s) { return s ? (int32_t)strtol(s, nullptr, 10) : 0; }
+static long long BBHOST_MS_ABI pe_atoll(const char* s) { return s ? atoll(s) : 0; }
+static double BBHOST_MS_ABI pe_atof(const char* s) { return s ? atof(s) : 0.0; }
+static int32_t BBHOST_MS_ABI pe_strtol(const char* s, char** end, int base) { return (int32_t)strtol(s, end, base); }
+static uint32_t BBHOST_MS_ABI pe_strtoul(const char* s, char** end, int base) { return (uint32_t)strtoul(s, end, base); }
+static long long BBHOST_MS_ABI pe_strtoll(const char* s, char** end, int base) { return strtoll(s, end, base); }
+static unsigned long long BBHOST_MS_ABI pe_strtoull(const char* s, char** end, int base) { return strtoull(s, end, base); }
+static double BBHOST_MS_ABI pe_strtod(const char* s, char** end) { return strtod(s, end); }
+static float BBHOST_MS_ABI pe_strtof(const char* s, char** end) { return strtof(s, end); }
+
+static int BBHOST_MS_ABI pe_tolower(int c) { return tolower(c); }
+static int BBHOST_MS_ABI pe_toupper(int c) { return toupper(c); }
+static int BBHOST_MS_ABI pe_isalpha(int c) { return isalpha(c); }
+static int BBHOST_MS_ABI pe_isdigit(int c) { return isdigit(c); }
+static int BBHOST_MS_ABI pe_isalnum(int c) { return isalnum(c); }
+static int BBHOST_MS_ABI pe_isspace(int c) { return isspace(c); }
+static int BBHOST_MS_ABI pe_isxdigit(int c) { return isxdigit(c); }
+static int BBHOST_MS_ABI pe_isprint(int c) { return isprint(c); }
+static int BBHOST_MS_ABI pe_ispunct(int c) { return ispunct(c); }
+static int BBHOST_MS_ABI pe_isupper(int c) { return isupper(c); }
+static int BBHOST_MS_ABI pe_islower(int c) { return islower(c); }
+static int BBHOST_MS_ABI pe_iscntrl(int c) { return iscntrl(c); }
+
+static size_t BBHOST_MS_ABI pe_crt_wcslen(const win_wchar* s) { return win_wcslen(s); }
+static size_t BBHOST_MS_ABI pe_crt_wcsnlen(const win_wchar* s, size_t maxlen) {
+    if (!s) return 0;
+    size_t n = 0;
+    while (n < maxlen && s[n]) ++n;
+    return n;
+}
+static size_t BBHOST_MS_ABI pe_crt_mbrtowc(win_wchar* pwc, const char* s, size_t n, mbstate_t*) {
+    if (!s) return 0;
+    if (n == 0) return (size_t)-2;
+    unsigned char c = (unsigned char)s[0];
+    if (c == 0) {
+        if (pwc) *pwc = 0;
+        return 0;
+    }
+    if (c < 0x80) {
+        if (pwc) *pwc = c;
+        return 1;
+    }
+    if ((c & 0xE0) == 0xC0) {
+        if (n < 2) return (size_t)-2;
+        if (pwc) *pwc = (win_wchar)(((c & 0x1F) << 6) | ((unsigned char)s[1] & 0x3F));
+        return 2;
+    }
+    if ((c & 0xF0) == 0xE0) {
+        if (n < 3) return (size_t)-2;
+        if (pwc) *pwc = (win_wchar)(((c & 0x0F) << 12) | (((unsigned char)s[1] & 0x3F) << 6) | ((unsigned char)s[2] & 0x3F));
+        return 3;
+    }
+    if (pwc) *pwc = '?';
+    return 1;
+}
+static size_t BBHOST_MS_ABI pe_crt_wcrtomb(char* s, win_wchar wc, mbstate_t*) {
+    if (!s) return 1;
+    if (wc < 0x80) {
+        s[0] = (char)wc;
+        return 1;
+    }
+    if (wc < 0x800) {
+        s[0] = (char)(0xC0 | (wc >> 6));
+        s[1] = (char)(0x80 | (wc & 0x3F));
+        return 2;
+    }
+    s[0] = (char)(0xE0 | (wc >> 12));
+    s[1] = (char)(0x80 | ((wc >> 6) & 0x3F));
+    s[2] = (char)(0x80 | (wc & 0x3F));
+    return 3;
+}
+static const struct lconv* BBHOST_MS_ABI pe_crt_localeconv() { return localeconv(); }
+static uintptr_t BBHOST_MS_ABI pe_beginthreadex(void* security, unsigned stack_size,
+                                                uint32_t (BBHOST_MS_ABI *start_addr)(void*),
+                                                void* arglist, unsigned initflag, unsigned* thrdaddr) {
+    uint32_t tid = 0;
+    void* h = pe_CreateThread(security, stack_size, start_addr, arglist, initflag, &tid);
+    if (thrdaddr) *thrdaddr = tid;
+    return (uintptr_t)h;
+}
+struct WIN_MEMORY_BASIC_INFORMATION {
+    void* BaseAddress;
+    void* AllocationBase;
+    uint32_t AllocationProtect;
+    uint16_t PartitionId;
+    uint16_t Pad;
+    size_t RegionSize;
+    uint32_t State;
+    uint32_t Protect;
+    uint32_t Type;
+    uint32_t Pad2;
+};
+static size_t BBHOST_MS_ABI pe_VirtualQuery(const void* lpAddress, void* lpBuffer, size_t dwLength) {
+    if (!lpBuffer || dwLength < sizeof(WIN_MEMORY_BASIC_INFORMATION)) return 0;
+    auto* mbi = (WIN_MEMORY_BASIC_INFORMATION*)lpBuffer;
+    memset(mbi, 0, sizeof(*mbi));
+    uintptr_t page = (uintptr_t)lpAddress & ~4095ULL;
+    mbi->BaseAddress = (void*)page;
+    mbi->AllocationBase = (void*)page;
+    mbi->AllocationProtect = 0x40;
+    mbi->RegionSize = 4096;
+    mbi->State = 0x1000;
+    mbi->Protect = 0x40;
+    mbi->Type = 0x20000;
+    std::lock_guard<std::mutex> lk(g_modules_mu);
+    for (auto* m : g_modules) {
+        if ((uintptr_t)lpAddress >= (uintptr_t)m->base &&
+            (uintptr_t)lpAddress < (uintptr_t)m->base + m->mapped_size) {
+            mbi->AllocationBase = m->base;
+            mbi->RegionSize = (uintptr_t)m->base + m->mapped_size - page;
+            mbi->Type = 0x1000000;
+            break;
+        }
+    }
+    return sizeof(*mbi);
+}
+static int BBHOST_MS_ABI pe_crt_wcscmp(const win_wchar* a, const win_wchar* b) {
+    while (*a && *a == *b) { ++a; ++b; }
+    return (int)*a - (int)*b;
+}
+static int BBHOST_MS_ABI pe_crt_wcsncmp(const win_wchar* a, const win_wchar* b, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        if (a[i] != b[i] || !a[i]) return (int)a[i] - (int)b[i];
+    }
+    return 0;
+}
+static win_wchar* BBHOST_MS_ABI pe_crt_wcscpy(win_wchar* d, const win_wchar* s) {
+    win_wchar* r = d;
+    while ((*d++ = *s++) != 0) {}
+    return r;
+}
+
+static std::string normalize_win_path(const char* p) {
+    if (!p) return "";
+    std::string s(p);
+    for (char& c : s) if (c == '\\') c = '/';
+    return s;
+}
+
+static FILE* BBHOST_MS_ABI pe_fopen(const char* path, const char* mode) {
+    if (!path || !mode) return nullptr;
+    std::string p = normalize_win_path(path);
+    return fopen(p.c_str(), mode);
+}
+static int BBHOST_MS_ABI pe_fopen_s(FILE** out, const char* path, const char* mode) {
+    if (!out) return EINVAL;
+    *out = pe_fopen(path, mode);
+    return *out ? 0 : errno;
+}
+static int BBHOST_MS_ABI pe_fclose(FILE* f) { return f ? fclose(f) : EOF; }
+static size_t BBHOST_MS_ABI pe_fread(void* ptr, size_t sz, size_t nmemb, FILE* f) { return f ? fread(ptr, sz, nmemb, f) : 0; }
+static size_t BBHOST_MS_ABI pe_fwrite(const void* ptr, size_t sz, size_t nmemb, FILE* f) { return f ? fwrite(ptr, sz, nmemb, f) : 0; }
+static int BBHOST_MS_ABI pe_fseek(FILE* f, int32_t off, int whence) { return f ? fseek(f, off, whence) : -1; }
+static int32_t BBHOST_MS_ABI pe_ftell(FILE* f) { return f ? (int32_t)ftell(f) : -1; }
+static int BBHOST_MS_ABI pe_fseeki64(FILE* f, int64_t off, int whence) { return f ? fseeko(f, off, whence) : -1; }
+static int64_t BBHOST_MS_ABI pe_ftelli64(FILE* f) { return f ? (int64_t)ftello(f) : -1; }
+static int BBHOST_MS_ABI pe_fflush(FILE* f) { return fflush(f); }
+static char* BBHOST_MS_ABI pe_fgets(char* s, int n, FILE* f) { return f ? fgets(s, n, f) : nullptr; }
+static int BBHOST_MS_ABI pe_fputs(const char* s, FILE* f) { return (s && f) ? fputs(s, f) : EOF; }
+static int BBHOST_MS_ABI pe_fputc(int c, FILE* f) { return f ? fputc(c, f) : EOF; }
+static int BBHOST_MS_ABI pe_fgetc(FILE* f) { return f ? fgetc(f) : EOF; }
+static int BBHOST_MS_ABI pe_ungetc(int c, FILE* f) { return f ? ungetc(c, f) : EOF; }
+static int BBHOST_MS_ABI pe_feof(FILE* f) { return f ? feof(f) : 1; }
+static int BBHOST_MS_ABI pe_ferror(FILE* f) { return f ? ferror(f) : 1; }
+static void BBHOST_MS_ABI pe_clearerr(FILE* f) { if (f) clearerr(f); }
+static int BBHOST_MS_ABI pe_remove(const char* path) {
+    if (!path) return -1;
+    std::string p = normalize_win_path(path);
+    return remove(p.c_str());
+}
+static int BBHOST_MS_ABI pe_rename(const char* o, const char* n) {
+    if (!o || !n) return -1;
+    std::string po = normalize_win_path(o), pn = normalize_win_path(n);
+    return rename(po.c_str(), pn.c_str());
+}
+static FILE* BBHOST_MS_ABI pe_acrt_iob_func(unsigned idx) {
+    if (idx == 0) return stdin;
+    if (idx == 1) return stdout;
+    return stderr;
+}
+static int BBHOST_MS_ABI pe_vsnprintf(char* buf, size_t len, const char* fmt, void* ms_args) {
+    return pe_stdio_common_vsprintf(0, buf, len, fmt, nullptr, ms_args);
+}
+static int BBHOST_MS_ABI pe_vsprintf(char* buf, const char* fmt, void* ms_args) {
+    return pe_stdio_common_vsprintf(0, buf, SIZE_MAX / 2, fmt, nullptr, ms_args);
+}
+static int BBHOST_MS_ABI pe_snprintf(char* buf, size_t len, const char* fmt, ...) {
+    __builtin_ms_va_list ap;
+    __builtin_ms_va_start(ap, fmt);
+    int r = pe_stdio_common_vsprintf(0, buf, len, fmt, nullptr, ap);
+    __builtin_ms_va_end(ap);
+    return r;
+}
+static int BBHOST_MS_ABI pe_sprintf(char* buf, const char* fmt, ...) {
+    __builtin_ms_va_list ap;
+    __builtin_ms_va_start(ap, fmt);
+    int r = pe_stdio_common_vsprintf(0, buf, SIZE_MAX / 2, fmt, nullptr, ap);
+    __builtin_ms_va_end(ap);
+    return r;
+}
+static int BBHOST_MS_ABI pe_stdio_common_vfprintf(uint64_t, FILE* f, const char* fmt, void*, void* ms_args) {
+    if (!f || !fmt) return -1;
+    SysVVaList vl{48, 304, ms_args, nullptr};
+    va_list ap;
+    memcpy(&ap, &vl, sizeof(vl));
+    return vfprintf(f, fmt, ap);
+}
+static int BBHOST_MS_ABI pe_vfprintf(FILE* f, const char* fmt, void* ms_args) {
+    return pe_stdio_common_vfprintf(0, f, fmt, nullptr, ms_args);
+}
+static int BBHOST_MS_ABI pe_fprintf(FILE* f, const char* fmt, ...) {
+    __builtin_ms_va_list ap;
+    __builtin_ms_va_start(ap, fmt);
+    int r = pe_stdio_common_vfprintf(0, f, fmt, nullptr, ap);
+    __builtin_ms_va_end(ap);
+    return r;
+}
+static int BBHOST_MS_ABI pe_printf(const char* fmt, ...) {
+    __builtin_ms_va_list ap;
+    __builtin_ms_va_start(ap, fmt);
+    int r = pe_stdio_common_vfprintf(0, stdout, fmt, nullptr, ap);
+    __builtin_ms_va_end(ap);
+    return r;
+}
+static int BBHOST_MS_ABI pe_stdio_common_vsscanf(uint64_t, const char* buf, size_t, const char* fmt, void*, void* ms_args) {
+    if (!buf || !fmt) return -1;
+    SysVVaList vl{48, 304, ms_args, nullptr};
+    va_list ap;
+    memcpy(&ap, &vl, sizeof(vl));
+    return vsscanf(buf, fmt, ap);
+}
+static int BBHOST_MS_ABI pe_sscanf(const char* buf, const char* fmt, ...) {
+    __builtin_ms_va_list ap;
+    __builtin_ms_va_start(ap, fmt);
+    int r = pe_stdio_common_vsscanf(0, buf, 0, fmt, nullptr, ap);
+    __builtin_ms_va_end(ap);
+    return r;
+}
+static int BBHOST_MS_ABI pe_puts(const char* s) { return s ? puts(s) : EOF; }
+static int BBHOST_MS_ABI pe_putchar(int c) { return putchar(c); }
+
+static double BBHOST_MS_ABI pe_sin(double x) { return sin(x); }
+static double BBHOST_MS_ABI pe_cos(double x) { return cos(x); }
+static double BBHOST_MS_ABI pe_tan(double x) { return tan(x); }
+static double BBHOST_MS_ABI pe_asin(double x) { return asin(x); }
+static double BBHOST_MS_ABI pe_acos(double x) { return acos(x); }
+static double BBHOST_MS_ABI pe_atan(double x) { return atan(x); }
+static double BBHOST_MS_ABI pe_atan2(double y, double x) { return atan2(y, x); }
+static double BBHOST_MS_ABI pe_sinh(double x) { return sinh(x); }
+static double BBHOST_MS_ABI pe_cosh(double x) { return cosh(x); }
+static double BBHOST_MS_ABI pe_tanh(double x) { return tanh(x); }
+static float BBHOST_MS_ABI pe_asinf(float x) { return asinf(x); }
+static float BBHOST_MS_ABI pe_acosf(float x) { return acosf(x); }
+static float BBHOST_MS_ABI pe_atan2f(float y, float x) { return atan2f(y, x); }
+static double BBHOST_MS_ABI pe_pow(double x, double y) { return pow(x, y); }
+static double BBHOST_MS_ABI pe_exp(double x) { return exp(x); }
+static float BBHOST_MS_ABI pe_expf(float x) { return expf(x); }
+static double BBHOST_MS_ABI pe_exp2(double x) { return exp2(x); }
+static double BBHOST_MS_ABI pe_log(double x) { return log(x); }
+static float BBHOST_MS_ABI pe_logf(float x) { return logf(x); }
+static double BBHOST_MS_ABI pe_log10(double x) { return log10(x); }
+static float BBHOST_MS_ABI pe_log10f(float x) { return log10f(x); }
+static double BBHOST_MS_ABI pe_ceil(double x) { return ceil(x); }
+static float BBHOST_MS_ABI pe_ceilf(float x) { return ceilf(x); }
+static double BBHOST_MS_ABI pe_round(double x) { return round(x); }
+static double BBHOST_MS_ABI pe_trunc(double x) { return trunc(x); }
+static float BBHOST_MS_ABI pe_truncf(float x) { return truncf(x); }
+static double BBHOST_MS_ABI pe_fmod(double x, double y) { return fmod(x, y); }
+static float BBHOST_MS_ABI pe_fmodf(float x, float y) { return fmodf(x, y); }
+static double BBHOST_MS_ABI pe_fabs(double x) { return fabs(x); }
+static float BBHOST_MS_ABI pe_fabsf(float x) { return fabsf(x); }
+static double BBHOST_MS_ABI pe_ldexp(double x, int e) { return ldexp(x, e); }
+static double BBHOST_MS_ABI pe_frexp(double x, int* e) { return frexp(x, e); }
+static double BBHOST_MS_ABI pe_modf(double x, double* i) { return modf(x, i); }
+static double BBHOST_MS_ABI pe_hypot(double x, double y) { return hypot(x, y); }
+static float BBHOST_MS_ABI pe_hypotf(float x, float y) { return hypotf(x, y); }
+static double BBHOST_MS_ABI pe_cbrt(double x) { return cbrt(x); }
+static float BBHOST_MS_ABI pe_cbrtf(float x) { return cbrtf(x); }
+static double BBHOST_MS_ABI pe_copysign(double x, double y) { return copysign(x, y); }
+static float BBHOST_MS_ABI pe_copysignf(float x, float y) { return copysignf(x, y); }
+
+typedef int (BBHOST_MS_ABI *PeQsortCmp)(const void*, const void*);
+static thread_local PeQsortCmp t_pe_qsort_cmp = nullptr;
+static int pe_qsort_trampoline(const void* a, const void* b) {
+    return t_pe_qsort_cmp(a, b);
+}
+static void BBHOST_MS_ABI pe_qsort(void* base, size_t nmemb, size_t size, PeQsortCmp cmp) {
+    if (!base || !cmp || nmemb < 2) return;
+    PeQsortCmp prev = t_pe_qsort_cmp;
+    t_pe_qsort_cmp = cmp;
+    qsort(base, nmemb, size, &pe_qsort_trampoline);
+    t_pe_qsort_cmp = prev;
+}
+static void* BBHOST_MS_ABI pe_bsearch(const void* key, const void* base, size_t nmemb, size_t size, PeQsortCmp cmp) {
+    if (!base || !cmp) return nullptr;
+    PeQsortCmp prev = t_pe_qsort_cmp;
+    t_pe_qsort_cmp = cmp;
+    void* res = bsearch(key, base, nmemb, size, &pe_qsort_trampoline);
+    t_pe_qsort_cmp = prev;
+    return res;
+}
+static int BBHOST_MS_ABI pe_rand() { return rand(); }
+static void BBHOST_MS_ABI pe_srand(unsigned s) { srand(s); }
+static void BBHOST_MS_ABI pe_abort() { abort(); }
+static void BBHOST_MS_ABI pe_exit(int c) { exit(c); }
+static const char* BBHOST_MS_ABI pe_getenv(const char* name) { return name ? getenv(name) : nullptr; }
+static int64_t BBHOST_MS_ABI pe_time64(int64_t* t) {
+    time_t v = time(nullptr);
+    if (t) *t = (int64_t)v;
+    return (int64_t)v;
+}
+static struct tm* BBHOST_MS_ABI pe_localtime64(const int64_t* t) {
+    if (!t) return nullptr;
+    time_t v = (time_t)*t;
+    return localtime(&v);
+}
+static int BBHOST_MS_ABI pe_localtime64_s(struct tm* out, const int64_t* t) {
+    if (!out || !t) return EINVAL;
+    time_t v = (time_t)*t;
+    return localtime_r(&v, out) ? 0 : EINVAL;
+}
+static struct tm* BBHOST_MS_ABI pe_gmtime64(const int64_t* t) {
+    if (!t) return nullptr;
+    time_t v = (time_t)*t;
+    return gmtime(&v);
+}
+static int32_t BBHOST_MS_ABI pe_clock() { return (int32_t)(clock() * 1000 / CLOCKS_PER_SEC); }
+static size_t BBHOST_MS_ABI pe_strftime(char* s, size_t max, const char* fmt, const struct tm* tm) {
+    return strftime(s, max, fmt, tm);
+}
+static int* BBHOST_MS_ABI pe_errno_ptr() { return &errno; }
+static void* BBHOST_MS_ABI pe_dllonexit(void* fn, void**, void**) { return fn; }
+static void BBHOST_MS_ABI pe_crt_lock(int) {}
+static void BBHOST_MS_ABI pe_crt_unlock(int) {}
+
+// Extended Kernel32 & BCrypt shims
+static void BBHOST_MS_ABI pe_Sleep(uint32_t ms) {
+    if (ms == 0) { sched_yield(); return; }
+    usleep((useconds_t)ms * 1000);
+}
+static uint32_t BBHOST_MS_ABI pe_SwitchToThread() { sched_yield(); return 1; }
+static void* BBHOST_MS_ABI pe_VirtualAlloc(void* addr, size_t size, uint32_t, uint32_t) {
+    if (size == 0) size = 4096;
+    void* p = mmap(addr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? nullptr : p;
+}
+static uint32_t BBHOST_MS_ABI pe_VirtualFree(void* addr, size_t size, uint32_t) {
+    if (addr && size) munmap(addr, size);
+    return 1;
+}
+static uint32_t BBHOST_MS_ABI pe_GetModuleHandleExA(uint32_t, const char* name, void** out) {
+    if (!out) return 0;
+    *out = name ? pe_GetModuleHandleA(name) : (g_modules.empty() ? nullptr : g_modules[0]->base);
+    return *out ? 1 : 0;
+}
+static void* BBHOST_MS_ABI pe_CreateFileA(const char* name, uint32_t access, uint32_t share, void* sa, uint32_t disp, uint32_t flags, void* tmpl) {
+    if (!name) return (void*)-1;
+    std::vector<win_wchar> w(strlen(name) + 1);
+    win_utf8_to_utf16(name, w.data(), w.size());
+    return pe_CreateFileW(w.data(), access, share, sa, disp, flags, tmpl);
+}
+static uint32_t BBHOST_MS_ABI pe_CreateDirectoryA(const char* path, void*) {
+    if (!path) return 0;
+    std::error_code ec;
+    return std::filesystem::create_directory(normalize_win_path(path), ec) ? 1 : 0;
+}
+static uint32_t BBHOST_MS_ABI pe_CreateDirectoryW(const win_wchar* path, void*) {
+    if (!path) return 0;
+    std::error_code ec;
+    return std::filesystem::create_directory(win_utf16_to_utf8(path), ec) ? 1 : 0;
+}
+static uint32_t BBHOST_MS_ABI pe_DeleteFileA(const char* path) {
+    if (!path) return 0;
+    std::error_code ec;
+    return std::filesystem::remove(normalize_win_path(path), ec) ? 1 : 0;
+}
+static uint32_t BBHOST_MS_ABI pe_DeleteFileW(const win_wchar* path) {
+    if (!path) return 0;
+    std::error_code ec;
+    return std::filesystem::remove(win_utf16_to_utf8(path), ec) ? 1 : 0;
+}
+static uint32_t BBHOST_MS_ABI pe_MoveFileExA(const char* src, const char* dst, uint32_t) {
+    if (!src || !dst) return 0;
+    std::error_code ec;
+    std::filesystem::rename(normalize_win_path(src), normalize_win_path(dst), ec);
+    return ec ? 0 : 1;
+}
+static uint32_t BBHOST_MS_ABI pe_MoveFileExW(const win_wchar* src, const win_wchar* dst, uint32_t) {
+    if (!src || !dst) return 0;
+    std::error_code ec;
+    std::filesystem::rename(win_utf16_to_utf8(src), win_utf16_to_utf8(dst), ec);
+    return ec ? 0 : 1;
+}
+static uint32_t BBHOST_MS_ABI pe_GetFileAttributesA(const char* path) {
+    if (!path) return 0xFFFFFFFFu;
+    struct stat st{};
+    std::string p = normalize_win_path(path);
+    if (stat(p.c_str(), &st) != 0) return 0xFFFFFFFFu;
+    return S_ISDIR(st.st_mode) ? 0x10u : 0x80u;
+}
+static uint32_t BBHOST_MS_ABI pe_GetEnvironmentVariableA(const char* name, char* buf, uint32_t size) {
+    if (!name) return 0;
+    const char* val = getenv(name);
+    if (!val) { t_last_error = 203; return 0; }
+    size_t len = strlen(val);
+    if (!buf || size <= len) return (uint32_t)(len + 1);
+    memcpy(buf, val, len + 1);
+    return (uint32_t)len;
+}
+static uint32_t BBHOST_MS_ABI pe_SetEnvironmentVariableA(const char* name, const char* val) {
+    if (!name) return 0;
+    return (val ? setenv(name, val, 1) : unsetenv(name)) == 0 ? 1 : 0;
+}
+static uint32_t BBHOST_MS_ABI pe_GetTickCount() { return (uint32_t)pe_GetTickCount64(); }
+static int32_t BBHOST_MS_ABI pe_BCryptGenRandom(void*, uint8_t* buf, uint32_t len, uint32_t) {
+    if (!buf || len == 0) return 0;
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0) return (int32_t)0xC0000001u;
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = read(fd, buf + got, len - got);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    close(fd);
+    return got == len ? 0 : (int32_t)0xC0000001u;
+}
+
 static void* resolve_import(const char* dll_name, const char* func_name, uint16_t) {
     if (!func_name) return nullptr;
     std::string dname = to_lower(dll_name ? dll_name : "");
@@ -2068,51 +2620,200 @@ static void* resolve_import(const char* dll_name, const char* func_name, uint16_
         if (strcmp(func_name, "_purecall") == 0) return (void*)&pe_purecall;
     }
 
-    // api-ms-win-crt-* imports
-    if (dname.find("api-ms-win-crt-") != std::string::npos) {
+    // BCRYPT.dll imports
+    if (dname == "bcrypt.dll" || dname == "bcrypt") {
+        if (strcmp(func_name, "BCryptGenRandom") == 0) return (void*)&pe_BCryptGenRandom;
+        return (void*)&pe_dummy_stub;
+    }
+
+    // api-ms-win-crt-* / ucrtbase.dll / msvcrt.dll imports
+    if (dname.find("api-ms-win-crt-") != std::string::npos || dname == "ucrtbase.dll" || dname == "msvcrt.dll") {
         if (strcmp(func_name, "malloc") == 0) return (void*)&pe_malloc;
         if (strcmp(func_name, "calloc") == 0) return (void*)&pe_calloc;
         if (strcmp(func_name, "realloc") == 0) return (void*)&pe_realloc;
         if (strcmp(func_name, "free") == 0) return (void*)&pe_free;
+        if (strcmp(func_name, "_aligned_malloc") == 0) return (void*)&pe_aligned_malloc;
+        if (strcmp(func_name, "_aligned_free") == 0) return (void*)&pe_aligned_free;
+        if (strcmp(func_name, "_msize") == 0) return (void*)&pe_msize;
         if (strcmp(func_name, "memcpy") == 0) return (void*)&pe_memcpy;
         if (strcmp(func_name, "memmove") == 0) return (void*)&pe_memmove;
         if (strcmp(func_name, "memset") == 0) return (void*)&pe_memset;
         if (strcmp(func_name, "memcmp") == 0) return (void*)&pe_memcmp;
+        if (strcmp(func_name, "memchr") == 0) return (void*)&pe_memchr;
         if (strcmp(func_name, "_callnewh") == 0) return (void*)&pe_callnewh;
         if (strcmp(func_name, "strcmp") == 0) return (void*)&pe_strcmp;
+        if (strcmp(func_name, "strncmp") == 0) return (void*)&pe_strncmp;
+        if (strcmp(func_name, "_stricmp") == 0 || strcmp(func_name, "stricmp") == 0) return (void*)&pe_stricmp;
+        if (strcmp(func_name, "_strnicmp") == 0 || strcmp(func_name, "strnicmp") == 0) return (void*)&pe_strnicmp;
         if (strcmp(func_name, "strlen") == 0) return (void*)&pe_strlen;
+        if (strcmp(func_name, "strnlen") == 0) return (void*)&pe_strnlen;
+        if (strcmp(func_name, "strcpy") == 0) return (void*)&pe_strcpy;
+        if (strcmp(func_name, "strncpy") == 0) return (void*)&pe_strncpy;
         if (strcmp(func_name, "strncpy_s") == 0) return (void*)&pe_strncpy_s;
+        if (strcmp(func_name, "strcat") == 0) return (void*)&pe_strcat;
+        if (strcmp(func_name, "strncat") == 0) return (void*)&pe_strncat;
+        if (strcmp(func_name, "strchr") == 0) return (void*)&pe_strchr;
+        if (strcmp(func_name, "strrchr") == 0) return (void*)&pe_strrchr;
+        if (strcmp(func_name, "strstr") == 0) return (void*)&pe_strstr;
+        if (strcmp(func_name, "strpbrk") == 0) return (void*)&pe_strpbrk;
+        if (strcmp(func_name, "strspn") == 0) return (void*)&pe_strspn;
+        if (strcmp(func_name, "strcspn") == 0) return (void*)&pe_strcspn;
+        if (strcmp(func_name, "_strdup") == 0 || strcmp(func_name, "strdup") == 0) return (void*)&pe_strdup;
+        if (strcmp(func_name, "strerror") == 0) return (void*)&pe_strerror;
+        if (strcmp(func_name, "atoi") == 0) return (void*)&pe_atoi;
+        if (strcmp(func_name, "atol") == 0) return (void*)&pe_atol;
+        if (strcmp(func_name, "atoll") == 0) return (void*)&pe_atoll;
+        if (strcmp(func_name, "atof") == 0) return (void*)&pe_atof;
+        if (strcmp(func_name, "strtol") == 0) return (void*)&pe_strtol;
+        if (strcmp(func_name, "strtoul") == 0) return (void*)&pe_strtoul;
+        if (strcmp(func_name, "strtoll") == 0 || strcmp(func_name, "_strtoi64") == 0) return (void*)&pe_strtoll;
+        if (strcmp(func_name, "strtoull") == 0 || strcmp(func_name, "_strtoui64") == 0) return (void*)&pe_strtoull;
+        if (strcmp(func_name, "strtod") == 0) return (void*)&pe_strtod;
+        if (strcmp(func_name, "strtof") == 0) return (void*)&pe_strtof;
+        if (strcmp(func_name, "tolower") == 0) return (void*)&pe_tolower;
+        if (strcmp(func_name, "toupper") == 0) return (void*)&pe_toupper;
+        if (strcmp(func_name, "isalpha") == 0) return (void*)&pe_isalpha;
+        if (strcmp(func_name, "isdigit") == 0) return (void*)&pe_isdigit;
+        if (strcmp(func_name, "isalnum") == 0) return (void*)&pe_isalnum;
+        if (strcmp(func_name, "isspace") == 0) return (void*)&pe_isspace;
+        if (strcmp(func_name, "isxdigit") == 0) return (void*)&pe_isxdigit;
+        if (strcmp(func_name, "isprint") == 0) return (void*)&pe_isprint;
+        if (strcmp(func_name, "ispunct") == 0) return (void*)&pe_ispunct;
+        if (strcmp(func_name, "isupper") == 0) return (void*)&pe_isupper;
+        if (strcmp(func_name, "islower") == 0) return (void*)&pe_islower;
+        if (strcmp(func_name, "iscntrl") == 0) return (void*)&pe_iscntrl;
+        if (strcmp(func_name, "wcslen") == 0) return (void*)&pe_crt_wcslen;
+        if (strcmp(func_name, "wcsnlen") == 0) return (void*)&pe_crt_wcsnlen;
+        if (strcmp(func_name, "mbrtowc") == 0) return (void*)&pe_crt_mbrtowc;
+        if (strcmp(func_name, "wcrtomb") == 0) return (void*)&pe_crt_wcrtomb;
+        if (strcmp(func_name, "localeconv") == 0) return (void*)&pe_crt_localeconv;
+        if (strcmp(func_name, "_beginthreadex") == 0) return (void*)&pe_beginthreadex;
+        if (strcmp(func_name, "wcscmp") == 0) return (void*)&pe_crt_wcscmp;
+        if (strcmp(func_name, "wcsncmp") == 0) return (void*)&pe_crt_wcsncmp;
+        if (strcmp(func_name, "wcscpy") == 0) return (void*)&pe_crt_wcscpy;
         if (strcmp(func_name, "wcscpy_s") == 0) return (void*)&pe_wcscpy_s;
+        if (strcmp(func_name, "fopen") == 0) return (void*)&pe_fopen;
+        if (strcmp(func_name, "fopen_s") == 0) return (void*)&pe_fopen_s;
+        if (strcmp(func_name, "fclose") == 0) return (void*)&pe_fclose;
+        if (strcmp(func_name, "fread") == 0) return (void*)&pe_fread;
+        if (strcmp(func_name, "fwrite") == 0) return (void*)&pe_fwrite;
+        if (strcmp(func_name, "fseek") == 0) return (void*)&pe_fseek;
+        if (strcmp(func_name, "ftell") == 0) return (void*)&pe_ftell;
+        if (strcmp(func_name, "_fseeki64") == 0) return (void*)&pe_fseeki64;
+        if (strcmp(func_name, "_ftelli64") == 0) return (void*)&pe_ftelli64;
+        if (strcmp(func_name, "fflush") == 0) return (void*)&pe_fflush;
+        if (strcmp(func_name, "fgets") == 0) return (void*)&pe_fgets;
+        if (strcmp(func_name, "fputs") == 0) return (void*)&pe_fputs;
+        if (strcmp(func_name, "fputc") == 0) return (void*)&pe_fputc;
+        if (strcmp(func_name, "fgetc") == 0) return (void*)&pe_fgetc;
+        if (strcmp(func_name, "ungetc") == 0) return (void*)&pe_ungetc;
+        if (strcmp(func_name, "feof") == 0) return (void*)&pe_feof;
+        if (strcmp(func_name, "ferror") == 0) return (void*)&pe_ferror;
+        if (strcmp(func_name, "clearerr") == 0) return (void*)&pe_clearerr;
+        if (strcmp(func_name, "remove") == 0) return (void*)&pe_remove;
+        if (strcmp(func_name, "rename") == 0) return (void*)&pe_rename;
+        if (strcmp(func_name, "__acrt_iob_func") == 0) return (void*)&pe_acrt_iob_func;
+        if (strcmp(func_name, "snprintf") == 0 || strcmp(func_name, "_snprintf") == 0) return (void*)&pe_snprintf;
+        if (strcmp(func_name, "vsnprintf") == 0 || strcmp(func_name, "_vsnprintf") == 0) return (void*)&pe_vsnprintf;
+        if (strcmp(func_name, "sprintf") == 0) return (void*)&pe_sprintf;
+        if (strcmp(func_name, "vsprintf") == 0) return (void*)&pe_vsprintf;
+        if (strcmp(func_name, "printf") == 0) return (void*)&pe_printf;
+        if (strcmp(func_name, "fprintf") == 0) return (void*)&pe_fprintf;
+        if (strcmp(func_name, "vfprintf") == 0) return (void*)&pe_vfprintf;
+        if (strcmp(func_name, "puts") == 0) return (void*)&pe_puts;
+        if (strcmp(func_name, "putchar") == 0) return (void*)&pe_putchar;
+        if (strcmp(func_name, "sscanf") == 0) return (void*)&pe_sscanf;
+        if (strcmp(func_name, "__stdio_common_vsprintf") == 0 || strcmp(func_name, "__stdio_common_vsprintf_s") == 0 ||
+            strcmp(func_name, "__stdio_common_vsnprintf_s") == 0) return (void*)&pe_stdio_common_vsprintf;
+        if (strcmp(func_name, "__stdio_common_vswprintf") == 0 || strcmp(func_name, "__stdio_common_vswprintf_s") == 0)
+            return (void*)&pe_stdio_common_vswprintf;
+        if (strcmp(func_name, "__stdio_common_vfprintf") == 0) return (void*)&pe_stdio_common_vfprintf;
+        if (strcmp(func_name, "__stdio_common_vsscanf") == 0) return (void*)&pe_stdio_common_vsscanf;
+        if (strcmp(func_name, "getenv") == 0) return (void*)&pe_getenv;
         if (strcmp(func_name, "getenv_s") == 0) return (void*)&pe_getenv_s;
         if (strcmp(func_name, "_wgetenv_s") == 0) return (void*)&pe_wgetenv_s;
+        if (strcmp(func_name, "qsort") == 0) return (void*)&pe_qsort;
+        if (strcmp(func_name, "bsearch") == 0) return (void*)&pe_bsearch;
+        if (strcmp(func_name, "rand") == 0) return (void*)&pe_rand;
+        if (strcmp(func_name, "srand") == 0) return (void*)&pe_srand;
+        if (strcmp(func_name, "abort") == 0) return (void*)&pe_abort;
+        if (strcmp(func_name, "exit") == 0 || strcmp(func_name, "_exit") == 0) return (void*)&pe_exit;
+        if (strcmp(func_name, "time") == 0 || strcmp(func_name, "_time64") == 0) return (void*)&pe_time64;
+        if (strcmp(func_name, "localtime") == 0 || strcmp(func_name, "_localtime64") == 0) return (void*)&pe_localtime64;
+        if (strcmp(func_name, "_localtime64_s") == 0) return (void*)&pe_localtime64_s;
+        if (strcmp(func_name, "gmtime") == 0 || strcmp(func_name, "_gmtime64") == 0) return (void*)&pe_gmtime64;
+        if (strcmp(func_name, "clock") == 0) return (void*)&pe_clock;
+        if (strcmp(func_name, "strftime") == 0) return (void*)&pe_strftime;
+        if (strcmp(func_name, "_errno") == 0) return (void*)&pe_errno_ptr;
         if (strcmp(func_name, "terminate") == 0) return (void*)&pe_terminate;
         if (strcmp(func_name, "_cexit") == 0) return (void*)&pe_cexit;
         if (strcmp(func_name, "_initterm") == 0) return (void*)&pe_initterm;
         if (strcmp(func_name, "_initterm_e") == 0) return (void*)&pe_initterm_e;
-        if (strcmp(func_name, "_crt_atexit") == 0) return (void*)&pe_crt_atexit;
+        if (strcmp(func_name, "_crt_atexit") == 0 || strcmp(func_name, "atexit") == 0 || strcmp(func_name, "_onexit") == 0)
+            return (void*)&pe_crt_atexit;
+        if (strcmp(func_name, "__dllonexit") == 0) return (void*)&pe_dllonexit;
+        if (strcmp(func_name, "_lock") == 0) return (void*)&pe_crt_lock;
+        if (strcmp(func_name, "_unlock") == 0) return (void*)&pe_crt_unlock;
         if (strcmp(func_name, "_configure_narrow_argv") == 0) return (void*)&pe_configure_narrow_argv;
         if (strcmp(func_name, "_initialize_narrow_environment") == 0) return (void*)&pe_initialize_narrow_environment;
         if (strcmp(func_name, "_initialize_onexit_table") == 0) return (void*)&pe_initialize_onexit_table;
         if (strcmp(func_name, "_register_onexit_function") == 0) return (void*)&pe_register_onexit_function;
         if (strcmp(func_name, "_execute_onexit_table") == 0) return (void*)&pe_execute_onexit_table;
         if (strcmp(func_name, "_seh_filter_dll") == 0) return (void*)&pe_seh_filter_dll;
-        if (strcmp(func_name, "_invoke_watson") == 0) return (void*)&pe_terminate;
-        if (strcmp(func_name, "__stdio_common_vsprintf") == 0) return (void*)&pe_stdio_common_vsprintf;
-        if (strcmp(func_name, "__stdio_common_vswprintf") == 0) return (void*)&pe_stdio_common_vswprintf;
-        if (strcmp(func_name, "__stdio_common_vswprintf_s") == 0) return (void*)&pe_stdio_common_vswprintf;
-        if (strcmp(func_name, "___lc_codepage_func") == 0) return (void*)&pe_TlsAlloc; // returns 0
+        if (strcmp(func_name, "_invoke_watson") == 0 || strcmp(func_name, "_amsg_exit") == 0) return (void*)&pe_terminate;
+        if (strcmp(func_name, "___lc_codepage_func") == 0 || strcmp(func_name, "__set_app_type") == 0 ||
+            strcmp(func_name, "__setusermatherr") == 0) return (void*)&pe_return_0;
         // Math
+        if (strcmp(func_name, "sin") == 0) return (void*)&pe_sin;
+        if (strcmp(func_name, "cos") == 0) return (void*)&pe_cos;
+        if (strcmp(func_name, "tan") == 0) return (void*)&pe_tan;
+        if (strcmp(func_name, "asin") == 0) return (void*)&pe_asin;
+        if (strcmp(func_name, "acos") == 0) return (void*)&pe_acos;
+        if (strcmp(func_name, "atan") == 0) return (void*)&pe_atan;
+        if (strcmp(func_name, "atan2") == 0) return (void*)&pe_atan2;
+        if (strcmp(func_name, "sinh") == 0) return (void*)&pe_sinh;
+        if (strcmp(func_name, "cosh") == 0) return (void*)&pe_cosh;
+        if (strcmp(func_name, "tanh") == 0) return (void*)&pe_tanh;
         if (strcmp(func_name, "atanf") == 0) return (void*)&pe_atanf;
+        if (strcmp(func_name, "atan2f") == 0) return (void*)&pe_atan2f;
+        if (strcmp(func_name, "asinf") == 0) return (void*)&pe_asinf;
+        if (strcmp(func_name, "acosf") == 0) return (void*)&pe_acosf;
         if (strcmp(func_name, "cosf") == 0) return (void*)&pe_cosf;
         if (strcmp(func_name, "sinf") == 0) return (void*)&pe_sinf;
         if (strcmp(func_name, "tanf") == 0) return (void*)&pe_tanf;
+        if (strcmp(func_name, "exp") == 0) return (void*)&pe_exp;
+        if (strcmp(func_name, "expf") == 0) return (void*)&pe_expf;
+        if (strcmp(func_name, "exp2") == 0) return (void*)&pe_exp2;
         if (strcmp(func_name, "exp2f") == 0) return (void*)&pe_exp2f;
+        if (strcmp(func_name, "log") == 0) return (void*)&pe_log;
+        if (strcmp(func_name, "logf") == 0) return (void*)&pe_logf;
         if (strcmp(func_name, "log2") == 0) return (void*)&pe_log2;
         if (strcmp(func_name, "log2f") == 0) return (void*)&pe_log2f;
+        if (strcmp(func_name, "log10") == 0) return (void*)&pe_log10;
+        if (strcmp(func_name, "log10f") == 0) return (void*)&pe_log10f;
+        if (strcmp(func_name, "pow") == 0) return (void*)&pe_pow;
         if (strcmp(func_name, "powf") == 0) return (void*)&pe_powf;
         if (strcmp(func_name, "floor") == 0) return (void*)&pe_floor;
         if (strcmp(func_name, "floorf") == 0) return (void*)&pe_floorf;
+        if (strcmp(func_name, "ceil") == 0) return (void*)&pe_ceil;
+        if (strcmp(func_name, "ceilf") == 0) return (void*)&pe_ceilf;
+        if (strcmp(func_name, "round") == 0) return (void*)&pe_round;
         if (strcmp(func_name, "roundf") == 0) return (void*)&pe_roundf;
+        if (strcmp(func_name, "trunc") == 0) return (void*)&pe_trunc;
+        if (strcmp(func_name, "truncf") == 0) return (void*)&pe_truncf;
+        if (strcmp(func_name, "fmod") == 0) return (void*)&pe_fmod;
+        if (strcmp(func_name, "fmodf") == 0) return (void*)&pe_fmodf;
+        if (strcmp(func_name, "fabs") == 0) return (void*)&pe_fabs;
+        if (strcmp(func_name, "fabsf") == 0) return (void*)&pe_fabsf;
+        if (strcmp(func_name, "ldexp") == 0) return (void*)&pe_ldexp;
+        if (strcmp(func_name, "frexp") == 0) return (void*)&pe_frexp;
+        if (strcmp(func_name, "modf") == 0) return (void*)&pe_modf;
+        if (strcmp(func_name, "hypot") == 0) return (void*)&pe_hypot;
+        if (strcmp(func_name, "hypotf") == 0) return (void*)&pe_hypotf;
+        if (strcmp(func_name, "cbrt") == 0) return (void*)&pe_cbrt;
+        if (strcmp(func_name, "cbrtf") == 0) return (void*)&pe_cbrtf;
+        if (strcmp(func_name, "copysign") == 0) return (void*)&pe_copysign;
+        if (strcmp(func_name, "copysignf") == 0) return (void*)&pe_copysignf;
         if (strcmp(func_name, "sqrt") == 0) return (void*)&pe_sqrt;
         if (strcmp(func_name, "sqrtf") == 0) return (void*)&pe_sqrtf;
         if (strcmp(func_name, "_dclass") == 0) return (void*)&pe_dclass;
@@ -2121,6 +2822,7 @@ static void* resolve_import(const char* dll_name, const char* func_name, uint16_
         if (strcmp(func_name, "_fdsign") == 0) return (void*)&pe_fdsign;
         if (strcmp(func_name, "_ldclass") == 0) return (void*)&pe_ldclass;
         if (strcmp(func_name, "_ldsign") == 0) return (void*)&pe_ldsign;
+        if (strcmp(func_name, "__C_specific_handler") == 0) return (void*)&pe_C_specific_handler;
     }
 
     // KERNEL32.dll imports
@@ -2221,9 +2923,31 @@ static void* resolve_import(const char* dll_name, const char* func_name, uint16_
         if (strcmp(func_name, "RtlLookupFunctionEntry") == 0) return (void*)&pe_RtlLookupFunctionEntry;
         if (strcmp(func_name, "RtlVirtualUnwind") == 0) return (void*)&pe_RtlVirtualUnwind;
         if (strcmp(func_name, "RtlPcToFileHeader") == 0) return (void*)&pe_RtlPcToFileHeader;
-        if (strcmp(func_name, "DisableThreadLibraryCalls") == 0) return (void*)&pe_TlsFree; // returns 1
-        if (strcmp(func_name, "SetThreadPriority") == 0) return (void*)&pe_TlsFree;
-        if (strcmp(func_name, "SetThreadDescription") == 0) return (void*)&pe_TlsAlloc; // returns 0
+        if (strcmp(func_name, "DisableThreadLibraryCalls") == 0) return (void*)&pe_return_1;
+        if (strcmp(func_name, "SetThreadPriority") == 0) return (void*)&pe_return_1;
+        if (strcmp(func_name, "SetThreadDescription") == 0) return (void*)&pe_return_0;
+        if (strcmp(func_name, "Sleep") == 0) return (void*)&pe_Sleep;
+        if (strcmp(func_name, "SwitchToThread") == 0) return (void*)&pe_SwitchToThread;
+        if (strcmp(func_name, "VirtualAlloc") == 0) return (void*)&pe_VirtualAlloc;
+        if (strcmp(func_name, "VirtualFree") == 0) return (void*)&pe_VirtualFree;
+        if (strcmp(func_name, "VirtualQuery") == 0) return (void*)&pe_VirtualQuery;
+        if (strcmp(func_name, "PeekNamedPipe") == 0) return (void*)&pe_PeekNamedPipe;
+        if (strcmp(func_name, "GetModuleHandleExA") == 0) return (void*)&pe_GetModuleHandleExA;
+        if (strcmp(func_name, "CreateFileA") == 0) return (void*)&pe_CreateFileA;
+        if (strcmp(func_name, "CreateDirectoryA") == 0) return (void*)&pe_CreateDirectoryA;
+        if (strcmp(func_name, "CreateDirectoryW") == 0) return (void*)&pe_CreateDirectoryW;
+        if (strcmp(func_name, "DeleteFileA") == 0) return (void*)&pe_DeleteFileA;
+        if (strcmp(func_name, "DeleteFileW") == 0) return (void*)&pe_DeleteFileW;
+        if (strcmp(func_name, "MoveFileExA") == 0) return (void*)&pe_MoveFileExA;
+        if (strcmp(func_name, "MoveFileExW") == 0) return (void*)&pe_MoveFileExW;
+        if (strcmp(func_name, "GetFileAttributesA") == 0) return (void*)&pe_GetFileAttributesA;
+        if (strcmp(func_name, "GetEnvironmentVariableA") == 0) return (void*)&pe_GetEnvironmentVariableA;
+        if (strcmp(func_name, "SetEnvironmentVariableA") == 0) return (void*)&pe_SetEnvironmentVariableA;
+        if (strcmp(func_name, "GetTickCount") == 0) return (void*)&pe_GetTickCount;
+        if (strcmp(func_name, "GetSystemTimePreciseAsFileTime") == 0) return (void*)&pe_GetSystemTimeAsFileTime;
+        if (strcmp(func_name, "AcquireSRWLockShared") == 0) return (void*)&pe_AcquireSRWLockExclusive;
+        if (strcmp(func_name, "ReleaseSRWLockShared") == 0) return (void*)&pe_ReleaseSRWLockExclusive;
+        if (strcmp(func_name, "WakeConditionVariable") == 0) return (void*)&pe_WakeAllConditionVariable;
         if (strcmp(func_name, "GetStartupInfoW") == 0) return (void*)&pe_GetStartupInfoW;
         if (strcmp(func_name, "GetCommandLineA") == 0) return (void*)&pe_GetCommandLineA;
         if (strcmp(func_name, "GetCommandLineW") == 0) return (void*)&pe_GetCommandLineW;

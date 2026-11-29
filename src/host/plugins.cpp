@@ -74,15 +74,24 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#if defined(__linux__) && defined(__x86_64__)
+#include "host/pe_loader.h"
+#endif
 #endif
 
 namespace {
 
+struct LibHandle {
+    void* ptr = nullptr;
+    bool pe = false;
+    explicit operator bool() const { return ptr != nullptr; }
+};
+
 struct Plugin {
     std::string name, path;
-    void* handle = nullptr;
-    int (*init)(const BbHostApi*) = nullptr;
-    int (*image)(const BbHostApi*) = nullptr;
+    LibHandle handle{};
+    void* init_fn = nullptr;
+    void* image_fn = nullptr;
     const BbPluginInfo* info = nullptr;
     const BbOption* options = nullptr;  // bb_plugin_options, ended by a zero type
     bool official = false;  // signed with the release key
@@ -109,31 +118,58 @@ struct Hook {
 };
 std::vector<Hook> g_hooks;  // by id, from 1
 
-void* sym(void* handle, const char* name) {
-#if defined(_WIN32)
-    return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(handle), name));
+bool is_pe_path(const std::string& path) {
+#if defined(__linux__) && defined(__x86_64__)
+    return path.size() > 4 && path.compare(path.size() - 4, 4, ".dll") == 0;
 #else
-    return dlsym(handle, name);
+    (void)path;
+    return false;
 #endif
 }
 
-void* open_lib(const std::string& path, std::string* err) {
+void* sym(LibHandle handle, const char* name) {
+    if (!handle.ptr) return nullptr;
+#if defined(_WIN32)
+    return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(handle.ptr), name));
+#else
+#if defined(__linux__) && defined(__x86_64__)
+    if (handle.pe) return pe_get_proc_address(handle.ptr, name);
+#endif
+    return dlsym(handle.ptr, name);
+#endif
+}
+
+LibHandle open_lib(const std::string& path, std::string* err) {
 #if defined(_WIN32)
     HMODULE h = LoadLibraryA(path.c_str());
     if (!h) *err = "error " + std::to_string(GetLastError());
-    return h;
+    return {h, false};
 #else
+#if defined(__linux__) && defined(__x86_64__)
+    if (is_pe_path(path)) {
+        void* h = pe_load_library(path.c_str());
+        if (!h) *err = "pe_load_library failed";
+        return {h, true};
+    }
+#endif
     void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!h) *err = dlerror();
-    return h;
+    return {h, false};
 #endif
 }
 
-void close_lib(void* handle) {
+void close_lib(LibHandle handle) {
+    if (!handle.ptr) return;
 #if defined(_WIN32)
-    FreeLibrary(static_cast<HMODULE>(handle));
+    FreeLibrary(static_cast<HMODULE>(handle.ptr));
 #else
-    dlclose(handle);
+#if defined(__linux__) && defined(__x86_64__)
+    if (handle.pe) {
+        pe_free_library(handle.ptr);
+        return;
+    }
+#endif
+    dlclose(handle.ptr);
 #endif
 }
 
@@ -1848,6 +1884,395 @@ const BbHostApi g_api = {
     &api_cutscene,
 };
 
+#if defined(__linux__) && defined(__x86_64__)
+// MS-ABI <-> SysV-ABI bridge for Windows x64 plugin DLLs loaded via pe_loader.
+template <auto Fn>
+struct MsApiWrap;
+
+template <typename R, typename... Args, R (*Fn)(Args...)>
+struct MsApiWrap<Fn> {
+    static R BBHOST_MS_ABI call(Args... args) { return Fn(args...); }
+    static R (*ptr())(Args...) { return reinterpret_cast<R (*)(Args...)>(&call); }
+};
+
+void BBHOST_MS_ABI pe_api_log(const char* fmt, ...) {
+    char line[1024];
+    __builtin_ms_va_list ms_ap;
+    __builtin_ms_va_start(ms_ap, fmt);
+    struct SysVVaList {
+        unsigned int gp_offset;
+        unsigned int fp_offset;
+        void* overflow_arg_area;
+        void* reg_save_area;
+    } vl{48, 304, ms_ap, nullptr};
+    va_list ap;
+    std::memcpy(&ap, &vl, sizeof(vl));
+    std::vsnprintf(line, sizeof(line), fmt, ap);
+    __builtin_ms_va_end(ms_ap);
+    host_log("plugin: %s", line);
+}
+
+std::mutex g_pe_cb_mu;
+
+struct PeHookCb { int (BBHOST_MS_ABI *fn)(const BbHookFrame*, void*); void* user; };
+std::vector<std::unique_ptr<PeHookCb>> g_pe_hook_cbs;
+int pe_hook_trampoline(const BbHookFrame* frame, void* u) {
+    auto* cb = static_cast<PeHookCb*>(u);
+    return cb->fn(frame, cb->user);
+}
+int BBHOST_MS_ABI pe_api_hook(std::uint64_t bn, const void* prologue, std::size_t n, BbHookFn fn, void* user) {
+    if (!fn) return 1;
+    auto cb = std::make_unique<PeHookCb>(PeHookCb{reinterpret_cast<int (BBHOST_MS_ABI *)(const BbHookFrame*, void*)>(fn), user});
+    PeHookCb* raw = cb.get();
+    const int r = api_hook(bn, prologue, n, &pe_hook_trampoline, raw);
+    if (r == 0) {
+        std::lock_guard<std::mutex> lk(g_pe_cb_mu);
+        g_pe_hook_cbs.push_back(std::move(cb));
+    }
+    return r;
+}
+
+struct PeHook2Cb { int (BBHOST_MS_ABI *fn)(BbHookCtx*, void*); void* user; };
+std::vector<std::unique_ptr<PeHook2Cb>> g_pe_hook2_cbs;
+int pe_hook2_trampoline(BbHookCtx* ctx, void* u) {
+    auto* cb = static_cast<PeHook2Cb*>(u);
+    return cb->fn(ctx, cb->user);
+}
+int BBHOST_MS_ABI pe_api_hook2(std::uint64_t bn, const void* prologue, std::size_t n, BbHookFn2 fn, void* user) {
+    if (!fn) return 1;
+    auto cb = std::make_unique<PeHook2Cb>(PeHook2Cb{reinterpret_cast<int (BBHOST_MS_ABI *)(BbHookCtx*, void*)>(fn), user});
+    PeHook2Cb* raw = cb.get();
+    const int r = api_hook2(bn, prologue, n, &pe_hook2_trampoline, raw);
+    if (r == 0) {
+        std::lock_guard<std::mutex> lk(g_pe_cb_mu);
+        g_pe_hook2_cbs.push_back(std::move(cb));
+    }
+    return r;
+}
+
+struct PeFrameCb { void (BBHOST_MS_ABI *fn)(void*); void* user; };
+std::vector<std::unique_ptr<PeFrameCb>> g_pe_frame_cbs;
+void pe_frame_trampoline(void* u) {
+    auto* cb = static_cast<PeFrameCb*>(u);
+    cb->fn(cb->user);
+}
+int BBHOST_MS_ABI pe_api_on_frame(void (*fn)(void*), void* user) {
+    if (!fn) return 1;
+    auto cb = std::make_unique<PeFrameCb>(PeFrameCb{reinterpret_cast<void (BBHOST_MS_ABI *)(void*)>(fn), user});
+    PeFrameCb* raw = cb.get();
+    {
+        std::lock_guard<std::mutex> lk(g_pe_cb_mu);
+        g_pe_frame_cbs.push_back(std::move(cb));
+    }
+    return api_on_frame(&pe_frame_trampoline, raw);
+}
+
+struct PeFlagCb { void (BBHOST_MS_ABI *fn)(std::uint32_t, int, void*); void* user; };
+std::vector<std::unique_ptr<PeFlagCb>> g_pe_flag_cbs;
+void pe_flag_trampoline(std::uint32_t id, int val, void* u) {
+    auto* cb = static_cast<PeFlagCb*>(u);
+    cb->fn(id, val, cb->user);
+}
+int BBHOST_MS_ABI pe_api_on_event_flag(void (*fn)(std::uint32_t, int, void*), void* user) {
+    if (!fn) return 1;
+    auto cb = std::make_unique<PeFlagCb>(PeFlagCb{reinterpret_cast<void (BBHOST_MS_ABI *)(std::uint32_t, int, void*)>(fn), user});
+    PeFlagCb* raw = cb.get();
+    {
+        std::lock_guard<std::mutex> lk(g_pe_cb_mu);
+        g_pe_flag_cbs.push_back(std::move(cb));
+    }
+    return api_on_event_flag(&pe_flag_trampoline, raw);
+}
+
+struct PeWorldLoadCb { void (BBHOST_MS_ABI *fn)(std::uint32_t, void*); void* user; };
+std::vector<std::unique_ptr<PeWorldLoadCb>> g_pe_world_load_cbs;
+void pe_world_load_trampoline(std::uint32_t block, void* u) {
+    auto* cb = static_cast<PeWorldLoadCb*>(u);
+    cb->fn(block, cb->user);
+}
+int BBHOST_MS_ABI pe_api_on_world_load(void (*fn)(std::uint32_t, void*), void* user) {
+    if (!fn) return 1;
+    auto cb = std::make_unique<PeWorldLoadCb>(PeWorldLoadCb{reinterpret_cast<void (BBHOST_MS_ABI *)(std::uint32_t, void*)>(fn), user});
+    PeWorldLoadCb* raw = cb.get();
+    {
+        std::lock_guard<std::mutex> lk(g_pe_cb_mu);
+        g_pe_world_load_cbs.push_back(std::move(cb));
+    }
+    return api_on_world_load(&pe_world_load_trampoline, raw);
+}
+
+struct PeOptionCb { void (BBHOST_MS_ABI *fn)(const char*, const char*, void*); void* user; };
+std::vector<std::unique_ptr<PeOptionCb>> g_pe_option_cbs;
+void pe_option_trampoline(const char* k, const char* v, void* u) {
+    auto* cb = static_cast<PeOptionCb*>(u);
+    cb->fn(k, v, cb->user);
+}
+int BBHOST_MS_ABI pe_api_on_option(const char* name, void (*fn)(const char*, const char*, void*), void* user) {
+    if (!name || !fn) return 1;
+    auto cb = std::make_unique<PeOptionCb>(PeOptionCb{reinterpret_cast<void (BBHOST_MS_ABI *)(const char*, const char*, void*)>(fn), user});
+    PeOptionCb* raw = cb.get();
+    {
+        std::lock_guard<std::mutex> lk(g_pe_cb_mu);
+        g_pe_option_cbs.push_back(std::move(cb));
+    }
+    return api_on_option(name, &pe_option_trampoline, raw);
+}
+
+struct PeActionCb { void (BBHOST_MS_ABI *fn)(const char*, void*); void* user; };
+std::vector<std::unique_ptr<PeActionCb>> g_pe_action_cbs;
+void pe_action_trampoline(const char* a, void* u) {
+    auto* cb = static_cast<PeActionCb*>(u);
+    cb->fn(a, cb->user);
+}
+int BBHOST_MS_ABI pe_api_on_action(const char* name, void (*fn)(const char*, void*), void* user) {
+    if (!name || !fn) return 1;
+    auto cb = std::make_unique<PeActionCb>(PeActionCb{reinterpret_cast<void (BBHOST_MS_ABI *)(const char*, void*)>(fn), user});
+    PeActionCb* raw = cb.get();
+    {
+        std::lock_guard<std::mutex> lk(g_pe_cb_mu);
+        g_pe_action_cbs.push_back(std::move(cb));
+    }
+    return api_on_action(name, &pe_action_trampoline, raw);
+}
+
+struct PeWorldRulesCb { void (BBHOST_MS_ABI *fn)(const char*, void*); void* user; };
+std::vector<std::unique_ptr<PeWorldRulesCb>> g_pe_world_rules_cbs;
+void pe_world_rules_trampoline(const char* r, void* u) {
+    auto* cb = static_cast<PeWorldRulesCb*>(u);
+    cb->fn(r, cb->user);
+}
+int BBHOST_MS_ABI pe_api_on_world_rules(const char* name, void (*fn)(const char*, void*), void* user) {
+    if (!name || !fn) return 1;
+    auto cb = std::make_unique<PeWorldRulesCb>(PeWorldRulesCb{reinterpret_cast<void (BBHOST_MS_ABI *)(const char*, void*)>(fn), user});
+    PeWorldRulesCb* raw = cb.get();
+    {
+        std::lock_guard<std::mutex> lk(g_pe_cb_mu);
+        g_pe_world_rules_cbs.push_back(std::move(cb));
+    }
+    return api_on_world_rules(name, &pe_world_rules_trampoline, raw);
+}
+
+struct PeCameraCb { void (BBHOST_MS_ABI *fn)(BbCamera*, void*); void* user; };
+std::vector<std::unique_ptr<PeCameraCb>> g_pe_camera_cbs;
+void pe_camera_trampoline(BbCamera* cam, void* u) {
+    auto* cb = static_cast<PeCameraCb*>(u);
+    cb->fn(cam, cb->user);
+}
+int BBHOST_MS_ABI pe_api_on_camera(void (*fn)(BbCamera*, void*), void* user) {
+    if (!fn) return 1;
+    auto cb = std::make_unique<PeCameraCb>(PeCameraCb{reinterpret_cast<void (BBHOST_MS_ABI *)(BbCamera*, void*)>(fn), user});
+    PeCameraCb* raw = cb.get();
+    {
+        std::lock_guard<std::mutex> lk(g_pe_cb_mu);
+        g_pe_camera_cbs.push_back(std::move(cb));
+    }
+    return api_on_camera(&pe_camera_trampoline, raw);
+}
+int BBHOST_MS_ABI pe_api_on_view(void (*fn)(BbCamera*, void*), void* user) {
+    if (!fn) return 1;
+    auto cb = std::make_unique<PeCameraCb>(PeCameraCb{reinterpret_cast<void (BBHOST_MS_ABI *)(BbCamera*, void*)>(fn), user});
+    PeCameraCb* raw = cb.get();
+    {
+        std::lock_guard<std::mutex> lk(g_pe_cb_mu);
+        g_pe_camera_cbs.push_back(std::move(cb));
+    }
+    return api_on_view(&pe_camera_trampoline, raw);
+}
+
+struct PeSceneCatCb { void (BBHOST_MS_ABI *fn)(std::uint64_t, void*); void* user; };
+std::vector<std::unique_ptr<PeSceneCatCb>> g_pe_scene_cat_cbs;
+void pe_scene_cat_trampoline(std::uint64_t cc, void* u) {
+    auto* cb = static_cast<PeSceneCatCb*>(u);
+    cb->fn(cc, cb->user);
+}
+int BBHOST_MS_ABI pe_api_on_scene_category(std::int32_t pass, void (*fn)(std::uint64_t, void*), void* user) {
+    auto ms_fn = reinterpret_cast<void (BBHOST_MS_ABI *)(std::uint64_t, void*)>(fn);
+    if (!ms_fn) return api_on_scene_category(pass, nullptr, user);
+    PeSceneCatCb* raw = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_pe_cb_mu);
+        for (const auto& e : g_pe_scene_cat_cbs) {
+            if (e->fn == ms_fn && e->user == user) { raw = e.get(); break; }
+        }
+        if (!raw) {
+            g_pe_scene_cat_cbs.push_back(std::make_unique<PeSceneCatCb>(PeSceneCatCb{ms_fn, user}));
+            raw = g_pe_scene_cat_cbs.back().get();
+        }
+    }
+    return api_on_scene_category(pass, &pe_scene_cat_trampoline, raw);
+}
+
+struct PeRenderCb { void (BBHOST_MS_ABI *fn)(const BbRenderCall*, void*); void* user; };
+std::vector<std::unique_ptr<PeRenderCb>> g_pe_render_cbs;
+std::once_flag g_pe_render_vk_once;
+void pe_render_trampoline(const BbRenderCall* call, void* u) {
+    auto* cb = static_cast<PeRenderCb*>(u);
+    if (!call) {
+        cb->fn(nullptr, cb->user);
+        return;
+    }
+    BbRenderCall pe_call = *call;
+    BbRenderDevice pe_dev{};
+    if (call->device) {
+        pe_dev = *call->device;
+        std::call_once(g_pe_render_vk_once, [&] {
+            if (call->device->get_instance_proc_addr || call->device->get_device_proc_addr) {
+                pe_set_vk_resolvers(
+                    reinterpret_cast<PFN_vkGetInstanceProcAddr>(call->device->get_instance_proc_addr),
+                    reinterpret_cast<PFN_vkGetDeviceProcAddr>(call->device->get_device_proc_addr));
+            }
+        });
+        pe_dev.get_instance_proc_addr =
+            reinterpret_cast<BbVkVoidFunction (*)(void*, const char*)>(&pe_vk_get_instance_proc_addr);
+        pe_dev.get_device_proc_addr =
+            reinterpret_cast<BbVkVoidFunction (*)(void*, const char*)>(&pe_vk_get_device_proc_addr);
+        pe_call.device = &pe_dev;
+    }
+    cb->fn(&pe_call, cb->user);
+}
+int BBHOST_MS_ABI pe_api_on_render(const char* name, std::uint32_t points, BbRenderFn fn, void* user) {
+    auto ms_fn = reinterpret_cast<void (BBHOST_MS_ABI *)(const BbRenderCall*, void*)>(fn);
+    if (!ms_fn) return api_on_render(name, points, nullptr, user);
+    PeRenderCb* raw = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_pe_cb_mu);
+        for (const auto& e : g_pe_render_cbs) {
+            if (e->fn == ms_fn && e->user == user) { raw = e.get(); break; }
+        }
+        if (!raw) {
+            g_pe_render_cbs.push_back(std::make_unique<PeRenderCb>(PeRenderCb{ms_fn, user}));
+            raw = g_pe_render_cbs.back().get();
+        }
+    }
+    return api_on_render(name, points, &pe_render_trampoline, raw);
+}
+
+struct PeCameraTargetCb { void* (BBHOST_MS_ABI *fn)(void*, void*); void* user; };
+std::vector<std::unique_ptr<PeCameraTargetCb>> g_pe_camera_target_cbs;
+void* pe_camera_target_trampoline(void* chr, void* u) {
+    auto* cb = static_cast<PeCameraTargetCb*>(u);
+    return cb->fn(chr, cb->user);
+}
+int BBHOST_MS_ABI pe_api_on_camera_target(void* (*fn)(void*, void*), void* user) {
+    if (!fn) return 1;
+    auto cb = std::make_unique<PeCameraTargetCb>(PeCameraTargetCb{reinterpret_cast<void* (BBHOST_MS_ABI *)(void*, void*)>(fn), user});
+    PeCameraTargetCb* raw = cb.get();
+    const int r = api_on_camera_target(&pe_camera_target_trampoline, raw);
+    if (r == 0) {
+        std::lock_guard<std::mutex> lk(g_pe_cb_mu);
+        g_pe_camera_target_cbs.push_back(std::move(cb));
+    }
+    return r;
+}
+
+const BbHostApi g_pe_api = {
+    BB_PLUGIN_API_VERSION, sizeof(BbHostApi),
+    reinterpret_cast<decltype(BbHostApi::log)>(&pe_api_log),
+    MsApiWrap<&api_config>::ptr(),
+    MsApiWrap<&api_data_dir>::ptr(),
+    MsApiWrap<&api_mods_dir>::ptr(),
+    MsApiWrap<&api_register_hle>::ptr(),
+    MsApiWrap<&api_eboot_sha256>::ptr(),
+    MsApiWrap<&api_eboot_is_109>::ptr(),
+    MsApiWrap<&api_guest_addr>::ptr(),
+    MsApiWrap<&api_read>::ptr(),
+    MsApiWrap<&api_write>::ptr(),
+    MsApiWrap<&api_patch>::ptr(),
+    reinterpret_cast<decltype(BbHostApi::hook)>(&pe_api_hook),
+    reinterpret_cast<decltype(BbHostApi::on_frame)>(&pe_api_on_frame),
+    MsApiWrap<&api_param_row>::ptr(),
+    MsApiWrap<&api_param_get>::ptr(),
+    MsApiWrap<&api_param_set>::ptr(),
+    MsApiWrap<&api_lua_event>::ptr(),
+    MsApiWrap<&api_event_flag_get>::ptr(),
+    MsApiWrap<&api_event_flag_set>::ptr(),
+    MsApiWrap<&api_player_stat_get>::ptr(),
+    MsApiWrap<&api_player_stat_set>::ptr(),
+    reinterpret_cast<decltype(BbHostApi::on_event_flag)>(&pe_api_on_event_flag),
+    MsApiWrap<&api_player_position>::ptr(),
+    MsApiWrap<&api_camera_get>::ptr(),
+    MsApiWrap<&api_player_block>::ptr(),
+    MsApiWrap<&api_player_warp>::ptr(),
+    MsApiWrap<&api_lamp_warp>::ptr(),
+    MsApiWrap<&api_symbol>::ptr(),
+    MsApiWrap<&api_call_guest>::ptr(),
+    reinterpret_cast<decltype(BbHostApi::hook2)>(&pe_api_hook2),
+    MsApiWrap<&api_param_ids>::ptr(),
+    reinterpret_cast<decltype(BbHostApi::on_world_load)>(&pe_api_on_world_load),
+    MsApiWrap<&api_chr_list>::ptr(),
+    MsApiWrap<&api_sp_effect_apply>::ptr(),
+    MsApiWrap<&api_sp_effect_has>::ptr(),
+    MsApiWrap<&api_plugin_dir>::ptr(),
+    MsApiWrap<&api_show_message>::ptr(),
+    MsApiWrap<&api_set_time_scale>::ptr(),
+    reinterpret_cast<decltype(BbHostApi::on_option)>(&pe_api_on_option),
+    reinterpret_cast<decltype(BbHostApi::on_action)>(&pe_api_on_action),
+    MsApiWrap<&api_game_file>::ptr(),
+    MsApiWrap<&api_overlay_file>::ptr(),
+    MsApiWrap<&api_set_rules>::ptr(),
+    reinterpret_cast<decltype(BbHostApi::on_world_rules)>(&pe_api_on_world_rules),
+    MsApiWrap<&api_visitor>::ptr(),
+    MsApiWrap<&api_replace_text>::ptr(),
+    MsApiWrap<&api_loading_screen>::ptr(),
+    MsApiWrap<&api_input>::ptr(),
+    MsApiWrap<&api_input_take>::ptr(),
+    reinterpret_cast<decltype(BbHostApi::on_camera)>(&pe_api_on_camera),
+    MsApiWrap<&api_key_bound>::ptr(),
+    MsApiWrap<&api_show_text>::ptr(),
+    reinterpret_cast<decltype(BbHostApi::on_scene_category)>(&pe_api_on_scene_category),
+    MsApiWrap<&api_draw_style>::ptr(),
+    MsApiWrap<&api_scene_snap>::ptr(),
+    MsApiWrap<&api_scene_filter>::ptr(),
+    MsApiWrap<&api_scene_scale>::ptr(),
+    MsApiWrap<&api_scene_colour_bits>::ptr(),
+    MsApiWrap<&api_grading_filter>::ptr(),
+    MsApiWrap<&api_gbuffer_ambient>::ptr(),
+    reinterpret_cast<decltype(BbHostApi::on_view)>(&pe_api_on_view),
+    MsApiWrap<&api_audio_crush>::ptr(),
+    MsApiWrap<&api_view_cutaway>::ptr(),
+    MsApiWrap<&api_view_cutaway2>::ptr(),
+    MsApiWrap<&api_view_cutaway_objects>::ptr(),
+    MsApiWrap<&api_scene_dither>::ptr(),
+    MsApiWrap<&api_camera_zoom>::ptr(),
+    MsApiWrap<&api_frame_info>::ptr(),
+    reinterpret_cast<decltype(BbHostApi::on_render)>(&pe_api_on_render),
+    MsApiWrap<&api_aa_claim>::ptr(),
+    MsApiWrap<&api_shader_override>::ptr(),
+    MsApiWrap<&api_shader_folder>::ptr(),
+    MsApiWrap<&api_shader_state>::ptr(),
+    MsApiWrap<&api_shader_source>::ptr(),
+    MsApiWrap<&api_shader_data>::ptr(),
+    reinterpret_cast<decltype(BbHostApi::on_camera_target)>(&pe_api_on_camera_target),
+    MsApiWrap<&api_world_pause>::ptr(),
+    MsApiWrap<&api_world_step>::ptr(),
+    MsApiWrap<&api_pad>::ptr(),
+    MsApiWrap<&api_pad_take>::ptr(),
+    MsApiWrap<&api_world_state>::ptr(),
+    MsApiWrap<&api_hud_hide>::ptr(),
+    MsApiWrap<&api_post_look>::ptr(),
+    MsApiWrap<&api_panel_show>::ptr(),
+    MsApiWrap<&api_panel_state>::ptr(),
+    MsApiWrap<&api_option_set>::ptr(),
+    MsApiWrap<&api_input_take_as>::ptr(),
+    MsApiWrap<&api_input_as>::ptr(),
+    MsApiWrap<&api_panel_rows>::ptr(),
+    MsApiWrap<&api_panel_value>::ptr(),
+    MsApiWrap<&api_panel_open>::ptr(),
+    MsApiWrap<&api_cutscene>::ptr(),
+};
+#endif
+
+int call_plugin_entry(const Plugin& p, void* fn) {
+#if defined(__linux__) && defined(__x86_64__)
+    if (p.handle.pe) {
+        using PeEntryFn = int (BBHOST_MS_ABI *)(const BbHostApi*);
+        return reinterpret_cast<PeEntryFn>(fn)(&g_pe_api);
+    }
+#endif
+    using NativeEntryFn = int (*)(const BbHostApi*);
+    return reinterpret_cast<NativeEntryFn>(fn)(&g_api);
+}
+
 std::string read_file(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
     return f ? std::string(std::istreambuf_iterator<char>(f), {}) : std::string();
@@ -1930,9 +2355,36 @@ PluginEntry entry_of(const std::string& file_name, const std::string& path, cons
 bool is_plugin_file(const std::string& n) {
 #if defined(_WIN32)
     return n.size() > 4 && n.compare(n.size() - 4, 4, ".dll") == 0;
+#elif defined(__linux__) && defined(__x86_64__)
+    return (n.size() > 3 && n.compare(n.size() - 3, 3, ".so") == 0) ||
+           (n.size() > 4 && n.compare(n.size() - 4, 4, ".dll") == 0);
 #else
     return n.size() > 3 && n.compare(n.size() - 3, 3, ".so") == 0;
 #endif
+}
+
+std::map<std::string, std::string> collect_plugin_files(const std::vector<std::string>& dirs) {
+    std::map<std::string, std::string> files;
+    for (const std::string& dir : dirs) {
+        std::vector<std::string> names;
+        if (!host_list_dir(dir.c_str(), &names)) continue;
+        for (const std::string& n : names) {
+            if (is_plugin_file(n)) files[n] = dir + "/" + n;
+        }
+    }
+#if defined(__linux__) && defined(__x86_64__)
+    // Prefer native .so when both <stem>.so and <stem>.dll are present.
+    for (auto it = files.begin(); it != files.end();) {
+        const std::string& n = it->first;
+        if (n.size() > 4 && n.compare(n.size() - 4, 4, ".dll") == 0 &&
+            files.count(n.substr(0, n.size() - 4) + ".so")) {
+            it = files.erase(it);
+        } else {
+            ++it;
+        }
+    }
+#endif
+    return files;
 }
 
 }  // namespace
@@ -1963,14 +2415,7 @@ void plugins_load() {
             }
         }
     }
-    std::map<std::string, std::string> files;
-    for (const std::string& dir : dirs) {
-        std::vector<std::string> names;
-        if (!host_list_dir(dir.c_str(), &names)) continue;
-        for (const std::string& n : names) {
-            if (is_plugin_file(n)) files[n] = dir + "/" + n;
-        }
-    }
+    const std::map<std::string, std::string> files = collect_plugin_files(dirs);
     // Official plugins carry <file>.sig: the release key's Ed25519 signature
     // over the file, made by the release workflow. A plugin with a signature
     // that does not verify was changed after signing and is not loaded;
@@ -2006,7 +2451,7 @@ void plugins_load() {
             continue;
         }
         std::string err;
-        void* h = open_lib(path, &err);
+        LibHandle h = open_lib(path, &err);
         if (!h) {
             host_log("plugin: %s: cannot load: %s", path.c_str(), err.c_str());
             continue;
@@ -2015,11 +2460,11 @@ void plugins_load() {
         p.name = name.substr(0, name.rfind('.'));
         p.path = path;
         p.handle = h;
-        p.init = reinterpret_cast<int (*)(const BbHostApi*)>(sym(h, "bb_plugin_init"));
-        p.image = reinterpret_cast<int (*)(const BbHostApi*)>(sym(h, "bb_plugin_image"));
+        p.init_fn = sym(h, "bb_plugin_init");
+        p.image_fn = sym(h, "bb_plugin_image");
         p.info = static_cast<const BbPluginInfo*>(sym(h, "bb_plugin_info"));
         p.options = static_cast<const BbOption*>(sym(h, "bb_plugin_options"));
-        if (!p.init && !p.image) {
+        if (!p.init_fn && !p.image_fn) {
             host_log("plugin: %s: no bb_plugin_init or bb_plugin_image; not a plugin", path.c_str());
             close_lib(h);
             continue;
@@ -2068,8 +2513,8 @@ void plugins_load() {
             std::lock_guard<std::mutex> lk(g_shader_owner_mu);
             g_shader_owners[p.name] = p.shader_owner;
         }
-        if (p.init) {
-            const int r = p.init(&g_api);
+        if (p.init_fn) {
+            const int r = call_plugin_entry(p, p.init_fn);
             if (r != 0) {
                 host_log("plugin: %s: init returned %d; unloaded", p.name.c_str(), r);
                 render_hooks_drop(p.name);  // what it registered goes with it
@@ -2134,8 +2579,8 @@ void plugins_image(ElfImage* image) {
     g_in_image = true;
     for (std::size_t i = 0; i < g_plugins.size();) {
         Plugin& p = g_plugins[i];
-        if (p.image) {
-            const int r = p.image(&g_api);
+        if (p.image_fn) {
+            const int r = call_plugin_entry(p, p.image_fn);
             if (r != 0) {
                 host_log("plugin: %s: image phase returned %d; unloaded", p.name.c_str(), r);
                 render_hooks_drop(p.name);
@@ -2285,14 +2730,7 @@ std::vector<std::string> plugins_dirs() {
 }
 
 std::vector<PluginEntry> plugins_scan() {
-    std::map<std::string, std::string> files;
-    for (const std::string& dir : plugins_dirs()) {
-        std::vector<std::string> names;
-        if (!host_list_dir(dir.c_str(), &names)) continue;
-        for (const std::string& n : names) {
-            if (is_plugin_file(n)) files[n] = dir + "/" + n;
-        }
-    }
+    const std::map<std::string, std::string> files = collect_plugin_files(plugins_dirs());
     std::vector<PluginEntry> out;
     for (const auto& [name, path] : files) {
         PluginEntry e;
@@ -2302,7 +2740,7 @@ std::vector<PluginEntry> plugins_scan() {
             bad = !official;
         }
         std::string err;
-        void* h = bad ? nullptr : open_lib(path, &err);
+        LibHandle h = bad ? LibHandle{} : open_lib(path, &err);
         if (h) {
             e = entry_of(name, path, static_cast<const BbPluginInfo*>(sym(h, "bb_plugin_info")),
                          static_cast<const BbOption*>(sym(h, "bb_plugin_options")));
